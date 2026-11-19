@@ -1,0 +1,26 @@
+# Internal material: the paper's source, the research log, reports, notes and lab-only scripts. It is a repository
+# of its own (private/.git) and is never pushed with the code.
+/private/
+
+# Motion data, retargeted libraries and pod bundles. BONES-SEED and LAFAN1 are licensed; scripts/ rebuilds them.
+/data/
+
+# Training outputs. Only the run scripts under runs/ are kept, and the patch that turns supermimic ed8f2d4 into the
+# tree in runs/sampler/code.
+/runs/**
+!/runs/**/
+!/runs/**/*.sh
+!/runs/**/*.py
+!/runs/sampler/supermimic.patch
+/runs/sampler/code/**
+/runs/**/__pycache__/
+
+# Outputs that scripts leave beside themselves.
+/scripts/runs/
+
+# Python and tooling.
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+imgui.ini

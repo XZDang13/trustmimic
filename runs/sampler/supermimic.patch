@@ -1,0 +1,743 @@
+diff -ruN a/scripts/diag_difficulty.py b/scripts/diag_difficulty.py
+--- a/scripts/diag_difficulty.py
++++ b/scripts/diag_difficulty.py
+@@ -0,0 +1,171 @@
++"""How well can a reset sampler know which motion frames are hard? Candidate estimators against the benchmark.
++
++Ground truth: every clip of the library played from its first frame as the benchmark plays it. Each frame's score is the
++discounted return-to-go over the return attainable from it, in [0, 1], averaged per 1 s bin (a fall earns nothing for the
++frames it cuts off). Per bin, against that:
++
++* tabular: the sampler state in the checkpoint (reset windows only, a few visits per bin).
++* value: the critic at the reference state of the bin's middle frame, over V_max. Needs no rollout.
++* imagined: H steps of the policy through the world model from that reference state, bootstrapped with the critic.
++* model error: the world model's one-step joint error along the benchmark rollouts.
++
++Written to --out as per-bin and per-clip tensors; rank them with scripts/diag_difficulty_rank.py.
++
++    python scripts/diag_difficulty.py runs/sampler/ckpt/fix_40000.pt --out runs/sampler/est_fix40000.pt
++"""
++
++import argparse
++from dataclasses import fields
++
++import torch
++
++from supermimic.eval import checkpoint_robot, eval_env_cfg
++from supermimic.wm.trainer import SuperMimicCfg, Trainer
++
++GAMMA = 0.99
++
++
++@torch.no_grad()
++def benchmark_pass(tr):
++    """Per-frame score and one-step model error on every clip, longest clips first so chunks need few idle steps."""
++    env, m, policy = tr.env, tr.env.motions, tr.policy
++    N, r_max = env.num_envs, tr.value_max * (1.0 - GAMMA)
++    score = torch.zeros(m.num_frames, device=tr.device)
++    model_err = torch.zeros(m.num_frames, device=tr.device)
++    clip_return = torch.zeros(m.num_clips, device=tr.device)
++    failed = torch.zeros(m.num_clips, dtype=torch.bool, device=tr.device)
++    order = m.clip_length.argsort(descending=True)
++    for start in range(0, m.num_clips, N):
++        clips = order[start : start + N]
++        env_clip = torch.cat((clips, clips[-1:].expand(N - clips.numel())))
++        length = m.clip_length[env_clip]
++        T = max(int(length.max()) - 1, 1)
++        obs = env.reset(frames=m.clip_start[env_clip])
++        alive = torch.ones(N, dtype=torch.bool, device=tr.device)
++        fell = torch.zeros_like(alive)
++        rewards = torch.zeros(T, N, device=tr.device)
++        errs = torch.zeros(T, N, device=tr.device)
++        for t in range(T):
++            action = policy(obs)
++            state = obs["state"]
++            with tr._autocast():
++                predicted = tr.world_model(state, action, obs["context"]).float()
++            obs, reward, terminated, truncated, info = env.step(action)
++            reached = info["next_obs"]["state"]
++            rewards[t] = reward * alive
++            errs[t] = (predicted[:, 13:] - reached[:, 13:]).square().mean(-1).sqrt() * alive
++            fell |= alive & terminated
++            alive &= ~(terminated | truncated)
++            if not alive.any():
++                break
++        go, ret = torch.zeros(N, device=tr.device), rewards.sum(0)
++        steps = (length - 1).clamp_min(1).float()
++        for t in reversed(range(T)):
++            go = rewards[t] + GAMMA * go
++            left = (length - 1 - t).clamp_min(1).float()
++            attainable = r_max * (1.0 - GAMMA**left) / (1.0 - GAMMA)
++            inside = t < length - 1
++            f = m.clip_start[env_clip[inside]] + t
++            score[f] = (go / attainable)[inside]
++            model_err[f] = errs[t][inside]
++        last = m.clip_start[env_clip] + (length - 1).clamp_min(0)
++        score[last] = score[(last - 1).maximum(m.clip_start[env_clip])]  # no step leaves the last frame
++        n = clips.numel()
++        clip_return[clips] = (ret / (r_max * steps))[:n]
++        failed[clips] = fell[:n]
++        if (start // N) % 5 == 0:
++            print(f"benchmark {start + n} / {m.num_clips}: {clip_return[order[: start + n]].mean():.4f}, "
++                  f"failed {int(failed.sum())}", flush=True)
++    return score, model_err, clip_return, failed
++
++
++def value_of(tr, critic_obs):
++    """V in float32: bf16 leaves only about 60 distinct values near V_max."""
++    with torch.autocast("cuda", enabled=False):
++        return tr._value(critic_obs.float()).float().squeeze(-1)
++
++
++def per_bin(m, frame_values):
++    total = torch.zeros(m.num_bins, device=frame_values.device).index_add_(0, m.frame_bin, frame_values)
++    count = torch.zeros(m.num_bins, device=frame_values.device).index_add_(0, m.frame_bin, torch.ones_like(frame_values))
++    return total / count
++
++
++@torch.no_grad()
++def amortized(tr, horizon, batch):
++    """Critic value and imagined return from the reference state of each bin's middle frame."""
++    env, m, task = tr.env, tr.env.motions, tr.task
++    frames_all = (m.bin_start + m.bin_end) // 2
++    value = torch.zeros(m.num_bins, device=tr.device)
++    imagined = torch.zeros(m.num_bins, device=tr.device)
++    survive = torch.zeros(m.num_bins, device=tr.device)
++    H = tr.env_cfg.history_len
++    scale, q0 = env.action_scale, env.default_joint_pos
++    for i in range(0, m.num_bins, batch):
++        frames = frames_all[i : i + batch]
++        n = frames.numel()
++        clip_end = m.clip_end[m.frame_clip[frames]]
++        state = torch.cat((m.root_pos[frames], m.root_quat[frames], m.root_lin_vel[frames], m.root_ang_vel[frames],
++                           m.joint_pos[frames], m.joint_vel[frames]), -1).float()
++        prev_action = ((m.joint_pos[frames].float() - q0) / scale)
++        context = torch.zeros(n, env.CONTEXT_DIM, device=tr.device)
++        context[:, 0] = 1.0
++        with tr._autocast():
++            proprio = task.proprio(state, prev_action, context)
++            goal = task.goal(state, frames, clip_end)
++            value[i : i + n] = value_of(tr, task.critic_obs(proprio, state, goal, context))
++            history = proprio[:, None].expand(-1, H, -1).clone()
++            c = torch.ones(n, device=tr.device)
++            live = (frames < clip_end).float()
++            J = torch.zeros(n, device=tr.device)
++            f = frames
++            for t in range(horizon):
++                state, history, prev_action, goal, reward, done, critic_obs = tr._imagine_step(
++                    state, history, prev_action, goal, f, clip_end, context)
++                f = torch.minimum(f + 1, clip_end)
++                truncated = (f >= clip_end).float()
++                J = J + GAMMA**t * c * live * reward.float()
++                c = c * (1.0 - done.float())
++                boot = live if t == horizon - 1 else truncated * live
++                J = J + GAMMA ** (t + 1) * c * boot * value_of(tr, critic_obs)
++                live = live * (1.0 - truncated)
++        imagined[i : i + n] = J
++        survive[i : i + n] = c
++        if (i // batch) % 50 == 0:
++            print(f"amortized {i + n} / {m.num_bins}", flush=True)
++    return value / tr.value_max, imagined / tr.value_max, survive
++
++
++def main():
++    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    p.add_argument("checkpoint")
++    p.add_argument("--motions", default="../supermimic/data/motions/bones_seed_23dof.npz")
++    p.add_argument("--num-envs", type=int, default=4096)
++    p.add_argument("--horizon", type=int, default=32)
++    p.add_argument("--out", required=True)
++    args = p.parse_args()
++
++    ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
++    known = {f.name for f in fields(SuperMimicCfg)}
++    cfg = SuperMimicCfg(**{k: v for k, v in ckpt["cfg"].items() if k in known})
++    cfg.compile, cfg.buffer_steps = False, 16
++    env_cfg = eval_env_cfg(args.motions, args.num_envs, robot=checkpoint_robot(args.checkpoint))
++    tr = Trainer(env_cfg, cfg, log_dir="/tmp/diag_difficulty")
++    tr.load(args.checkpoint)
++    tr.policy.eval(), tr.critic.eval(), tr.world_model.eval()
++    m = tr.env.motions
++    print(m, flush=True)
++
++    value, imagined, survive = amortized(tr, args.horizon, args.num_envs)
++    score, model_err, clip_return, failed = benchmark_pass(tr)
++    torch.save({"checkpoint": args.checkpoint, "truth": per_bin(m, score).cpu(), "bin_err": per_bin(m, model_err).cpu(),
++                "value": value.cpu(), "imagined": imagined.cpu(), "survive": survive.cpu(),
++                "tabular": ckpt["sampler"]["bin_score"].float().cpu(), "visits": ckpt["sampler"]["bin_visits"].float().cpu(),
++                "clip_return": clip_return.cpu(), "failed": failed.cpu(), "frame_clip": m.frame_clip[m.bin_start].cpu(),
++                "bin_start": m.bin_start.cpu(), "bin_end": m.bin_end.cpu(), "clip_end": m.clip_end[m.frame_clip[m.bin_start]].cpu(),
++                "bin_low": (score.new_full((m.num_bins,), 1.0).scatter_reduce_(0, m.frame_bin, score, "amin")).cpu()}, args.out)
++    print("saved", args.out, flush=True)
++
++
++if __name__ == "__main__":
++    main()
+diff -ruN a/scripts/train_supermimic.py b/scripts/train_supermimic.py
+--- a/scripts/train_supermimic.py
++++ b/scripts/train_supermimic.py
+@@ -10,6 +10,8 @@
+ # less fragmentation in torch's caching allocator, so the simulator's CUDA-graph launches still find memory
+ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+ 
++import torch
++
+ from supermimic.envs import G1TrackingEnvCfg
+ from supermimic.wm.trainer import SuperMimicCfg, Trainer
+ 
+@@ -44,11 +46,27 @@
+                    help="network input scaling (default: fixed)")
+     p.add_argument("--wm-output-norm", action=argparse.BooleanOptionalAction, default=None,
+                    help="scale the world model's predicted deltas and loss by running statistics (default: on)")
++    p.add_argument("--warmup-steps", type=int, default=None,
++                   help="simulator steps per env before the first update; a resumed run has an empty replay")
++    p.add_argument("--sampler-min-frames-left", type=int, default=0,
++                   help="no resets closer to the clip end (a clip keeps at least its first half)")
++    p.add_argument("--sampler-average-visits", action="store_true",
++                   help="average a bin's first visits before the EMA takes over")
++    p.add_argument("--sampler-mix", type=float, nargs=3, default=(0.5, 0.4, 0.1), help="uniform, hard and past shares")
++    p.add_argument("--hard-refresh", type=int, default=0, help="rank all bins by imagined return every so many iterations")
++    p.add_argument("--hard-fraction", type=float, default=0.02)
++    p.add_argument("--hard-falls", action="store_true", help="the hard set also takes the bins where real episodes fell")
++    p.add_argument("--policy-ema", type=int, nargs="*", default=(), help="time constants, in iterations, of eval-only policy weight averages")
++    p.add_argument("--policy-ema-start", type=int, default=0, help="the averages start from the policy at this iteration")
++    p.add_argument("--hard-bins", default=None, help="fixed hard set: a saved tensor of bin indices")
+     args = p.parse_args()
+ 
+     env_cfg = G1TrackingEnvCfg(motion_files=args.motions, num_envs=args.num_envs, device=args.device,
+-                               robot=args.robot)
++                               robot=args.robot, sampler_min_frames_left=args.sampler_min_frames_left,
++                               sampler_average_visits=args.sampler_average_visits, sampler_mix=tuple(args.sampler_mix))
+     cfg = SuperMimicCfg()
++    cfg.hard_refresh, cfg.hard_fraction, cfg.hard_falls = args.hard_refresh, args.hard_fraction, args.hard_falls
++    cfg.policy_ema, cfg.policy_ema_start = tuple(args.policy_ema), args.policy_ema_start
+     if args.imagine_batch:
+         cfg.imagine_batch = args.imagine_batch
+     if args.wm_batch_size:
+@@ -69,11 +87,15 @@
+         cfg.input_norm = args.input_norm
+     if args.wm_output_norm is not None:
+         cfg.wm_output_norm = args.wm_output_norm
++    if args.warmup_steps is not None:
++        cfg.warmup_steps = args.warmup_steps
+ 
+     trainer = Trainer(env_cfg, cfg, seed=args.seed, log_dir=args.log_dir, use_wandb=args.wandb)
+     print(trainer.env.motions)
+     if args.resume:
+         trainer.load(args.resume)
++    if args.hard_bins:
++        trainer.env.sampler.set_hard_bins(torch.load(args.hard_bins))
+     try:
+         trainer.train(args.iterations, save_interval=args.save_interval, log_interval=args.log_interval)
+     finally:
+diff -ruN a/supermimic/envs/g1_tracking_env.py b/supermimic/envs/g1_tracking_env.py
+--- a/supermimic/envs/g1_tracking_env.py
++++ b/supermimic/envs/g1_tracking_env.py
+@@ -104,6 +104,9 @@
+     adaptive_sampling: bool = True
+     sampler_gamma: float = 0.99
+     sampler_window: int = 250
++    sampler_min_frames_left: int = 0        # no resets closer to the clip end, a clip keeping at least its first half
++    sampler_average_visits: bool = False    # average a bin's first visits before the EMA takes over
++    sampler_mix: tuple[float, float, float] = (0.5, 0.4, 0.1)  # uniform, hard, past
+ 
+ 
+ def env_dims(num_actions: int) -> dict[str, int]:
+@@ -148,7 +151,8 @@
+             r.body_pos[0] + r.body_ori[0] + r.body_lin_vel[0] + r.body_ang_vel[0] + r.anchor_pos[0] + r.anchor_ori[0]
+         ) * self.control_dt
+         self.sampler = ReturnBasedSampler(
+-            self.motions, n, max_step_reward, gamma=cfg.sampler_gamma, window=cfg.sampler_window
++            self.motions, n, max_step_reward, gamma=cfg.sampler_gamma, window=cfg.sampler_window,
++            min_frames_left=cfg.sampler_min_frames_left, average_visits=cfg.sampler_average_visits, mix=tuple(cfg.sampler_mix),
+         )
+ 
+     # ------------------------------------------------------------------ build
+diff -ruN a/supermimic/motion/sampler.py b/supermimic/motion/sampler.py
+--- a/supermimic/motion/sampler.py
++++ b/supermimic/motion/sampler.py
+@@ -12,6 +12,16 @@
+ bin it started in; a window that ends in a timeout (clip end) is normalised by
+ the best return attainable over its actual length, so short clip tails are not
+ mistaken for failures, while a termination is normalised by the full window.
++
++Two options, off by default. ``min_frames_left`` keeps resets away from clip ends: a reset there earns a window of a few
++steps, mostly recovery from the reset perturbation, so it scores low and draws the softmax while adding almost no data.
++``average_visits`` averages a bin's first visits before the EMA takes over, so a score taken from an early policy does
++not last: at 1 s bins over a large library a bin is visited a few times in a whole run.
++
++Falls are counted per bin in every mode, at the eligible bin that holds the frame ``fall_lead`` frames before the fall,
++since the cause comes before the fall. A hard set ranked by the models can then also take the bins where real episodes
++fell (``take_fall_bins``), which covers the falls the models do not predict, or be ranked by failure rate alone
++(``fall_rates``), the score of failure-rate curricula.
+ """
+ 
+ from __future__ import annotations
+@@ -32,6 +42,9 @@
+         mix: tuple[float, float, float] = (0.5, 0.4, 0.1),
+         temperature: float = 25.0,
+         ema: float = 0.1,
++        min_frames_left: int = 0,
++        average_visits: bool = False,
++        fall_lead: int = 25,
+     ):
+         self.lib = library
+         self.device = library.device
+@@ -40,12 +53,24 @@
+         self._mix = torch.tensor(mix, device=self.device)
+         self.temperature = temperature
+         self.ema = ema
++        self.average_visits = average_visits
+         self.max_step_reward = max_step_reward
+ 
++        # the last frame a reset may use, per bin; a clip keeps at least its first half
++        clip = library.frame_clip[library.bin_start]
++        self.last_reset_frame = library.clip_end[clip] - (library.clip_length[clip] // 2).clamp_max(min_frames_left)
++        self.eligible = library.bin_start <= self.last_reset_frame
++        self.eligible_bins = self.eligible.nonzero().squeeze(-1)
++        self.hard_bins = None
++
+         nb = library.num_bins
+         self.bin_score = torch.zeros(nb, device=self.device)  # G_b / G_max in [0, 1]; 0 = pessimistic start
+         self.bin_visits = torch.zeros(nb, device=self.device)
+         self.past_weight = torch.full((nb,), 1.0 / nb, device=self.device)
++        self.fall_lead = fall_lead
++        self.falls = torch.zeros(nb, device=self.device)  # since the last take_fall_bins
++        self.fall_count = torch.zeros(nb, device=self.device)  # decayed at each fall_rates call, for a failure-rate score
++        self.exposure = torch.zeros(nb, device=self.device)  # env steps credited to each bin the same way as falls
+ 
+         self.start_bin = torch.zeros(num_envs, device=self.device, dtype=torch.long)
+         self.ret = torch.zeros(num_envs, device=self.device)
+@@ -55,21 +80,32 @@
+     def _gmax(self, n: torch.Tensor) -> torch.Tensor:
+         return self.max_step_reward * (1.0 - self.gamma ** n.float()) / (1.0 - self.gamma)
+ 
++    def set_hard_bins(self, bins: torch.Tensor):
++        """Draw the hard share uniformly from ``bins`` instead of the softmax; past weight then counts these sets."""
++        if self.hard_bins is None:
++            self.past_weight.zero_()
++        self.hard_bins = bins.to(self.device)
++        self.past_weight[self.hard_bins] += 1.0 / self.hard_bins.numel()
++
+     def softmax_weights(self) -> torch.Tensor:
+-        return torch.softmax(-self.temperature * self.bin_score, dim=0)
++        return torch.softmax((-self.temperature * self.bin_score).masked_fill(~self.eligible, -torch.inf), dim=0)
+ 
+     def sample_frames(self, n: int) -> torch.Tensor:
+         """Draw ``n`` flat frame indices into the motion library."""
+         nb = self.lib.num_bins
+-        soft = self.softmax_weights()
+-        self.past_weight += soft
++        if self.hard_bins is None:
++            soft = self.softmax_weights()
++            self.past_weight += soft
+         # draw from all three and pick per sample, avoiding host syncs on per-source counts
+         source = torch.multinomial(self._mix, n, replacement=True)
+-        uniform = torch.randint(0, nb, (n,), device=self.device)
+-        hard = torch.multinomial(soft, n, replacement=True)
+-        past = torch.multinomial(self.past_weight, n, replacement=True)
++        uniform = self.eligible_bins[torch.randint(0, self.eligible_bins.numel(), (n,), device=self.device)]
++        if self.hard_bins is None:
++            hard = torch.multinomial(soft, n, replacement=True)
++        else:
++            hard = self.hard_bins[torch.randint(0, self.hard_bins.numel(), (n,), device=self.device)]
++        past = torch.multinomial(self.past_weight * self.eligible, n, replacement=True)
+         bins = torch.where(source == 0, uniform, torch.where(source == 1, hard, past))
+-        lo, hi = self.lib.bin_start[bins], self.lib.bin_end[bins]
++        lo, hi = self.lib.bin_start[bins], self.lib.bin_end[bins].minimum(self.last_reset_frame[bins])
+         return lo + (torch.rand(n, device=self.device) * (hi - lo + 1).float()).long().clamp_max(hi - lo)
+ 
+     def begin(self, env_ids: torch.Tensor, frames: torch.Tensor):
+@@ -92,9 +128,14 @@
+         total = torch.zeros_like(self.bin_score).index_add_(0, self.start_bin, torch.where(closed > 0, score, 0.0))
+         count = torch.zeros_like(self.bin_score).index_add_(0, self.start_bin, closed)
+         mean = total / count.clamp_min(1.0)
+-        new = torch.where(self.bin_visits == 0, mean, (1 - self.ema) * self.bin_score + self.ema * mean)
++        rate = (1.0 / (self.bin_visits + 1.0)).clamp_min(self.ema) if self.average_visits else self.ema
++        new = torch.where(self.bin_visits == 0, mean, (1 - rate) * self.bin_score + rate * mean)
+         self.bin_score.copy_(torch.where(count > 0, new, self.bin_score))
+         self.bin_visits += count
++        credit = self.lib.frame_bin[self.fall_frames(frames)]
++        self.falls.index_add_(0, credit, terminated.float())
++        self.fall_count.index_add_(0, credit, terminated.float())
++        self.exposure.index_add_(0, credit, torch.ones_like(reward))
+         # windows that filled up mid-episode restart from the bin the env is in now
+         cont = window_full & ~(terminated | truncated)
+         self.start_bin.copy_(torch.where(cont, self.lib.frame_bin[frames], self.start_bin))
+@@ -102,6 +143,29 @@
+         self.discount.masked_fill_(cont, 1.0)
+         self.steps.masked_fill_(cont, 0)
+ 
++    def fall_frames(self, frames: torch.Tensor) -> torch.Tensor:
++        """The reset frame credited for a fall at ``frames``: ``fall_lead`` earlier, inside the clip and its reset range."""
++        clip = self.lib.frame_clip[frames]
++        start = self.lib.clip_end[clip] - self.lib.clip_length[clip] + 1
++        return (frames - self.fall_lead).maximum(start).minimum(self.last_reset_frame[self.lib.frame_bin[frames]])
++
++    def take_fall_bins(self) -> torch.Tensor:
++        """Eligible bins with a fall since the last call; the counts restart."""
++        bins = ((self.falls > 0) & self.eligible).nonzero().squeeze(-1)
++        self.falls.zero_()
++        return bins
++
++    def fall_rates(self, prior_steps: float = 50.0, decay: float = 0.5) -> torch.Tensor:
++        """Falls per env step for every bin, shrunk toward the rate over all eligible bins by ``prior_steps`` of exposure.
++
++        Bins with no falls then rank by exposure, the least practiced first. Both counts are multiplied by ``decay``
++        afterwards, so each call weighs the last interval as much as everything before it."""
++        mean = self.fall_count[self.eligible].sum() / self.exposure[self.eligible].sum().clamp_min(1.0)
++        rate = (self.fall_count + prior_steps * mean) / (self.exposure + prior_steps)
++        self.fall_count.mul_(decay)
++        self.exposure.mul_(decay)
++        return rate
++
+     def stats(self) -> dict[str, float]:
+         visited = self.bin_visits > 0
+         return {
+diff -ruN a/supermimic/wm/amortized.py b/supermimic/wm/amortized.py
+--- a/supermimic/wm/amortized.py
++++ b/supermimic/wm/amortized.py
+@@ -0,0 +1,92 @@
++"""Reset bins ranked by the models: the policy's imagined return from each bin's reference state.
++
++Every bin is scored at once from the current policy, world model and critic, with no simulator rollout: the rollout starts
++on the reference with the previous action of its pose and nominal context, so scores carry no reset transient, and all use
++the same horizon, the critic taking over at a clip end.
++"""
++
++from __future__ import annotations
++
++import torch
++
++
++def _value(tr, critic_obs):
++    with torch.autocast(tr.device.type, enabled=False):
++        return tr._value(critic_obs.float()).float().squeeze(-1)
++
++
++@torch.no_grad()
++def imagined_scores(tr, frames, horizon: int, batch: int) -> torch.Tensor:
++    """Imagined return over V_max from reference ``frames``, in fixed-size batches. At ``horizon`` 0 it is the critic's
++    value at the reference state."""
++    env, m, task = tr.env, tr.env.motions, tr.task
++    step = getattr(tr, "score_step", tr._imagine_step)  # a trainer whose imagined step returns more supplies these seven
++    scores = torch.zeros(frames.numel(), device=tr.device)
++    for i in range(0, frames.numel(), batch):
++        n = min(batch, frames.numel() - i)
++        f = torch.cat((frames[i : i + n], frames[i + n - 1 :][:1].expand(batch - n)))  # compiled steps keep one shape
++        clip_end = m.clip_end[m.frame_clip[f]]
++        q = m.joint_pos[f].float()
++        state = torch.cat((m.root_pos[f], m.root_quat[f], m.root_lin_vel[f], m.root_ang_vel[f], q, m.joint_vel[f]), -1).float()
++        prev_action = (q - env.default_joint_pos) / env.action_scale
++        context = torch.zeros(batch, env.CONTEXT_DIM, device=tr.device)
++        context[:, 0] = 1.0
++        with tr._autocast():
++            proprio = task.proprio(state, prev_action, context)
++            goal = task.goal(state, f, clip_end)
++            if horizon == 0:
++                scores[i : i + n] = _value(tr, task.critic_obs(proprio, state, goal, context))[:n]
++                continue
++            history = proprio[:, None].expand(-1, tr.env_cfg.history_len, -1).clone()
++            survival, live = torch.ones(batch, device=tr.device), (f < clip_end).float()
++            total = torch.zeros(batch, device=tr.device)
++            for t in range(horizon):
++                state, history, prev_action, goal, reward, done, critic_obs = step(
++                    state, history, prev_action, goal, f, clip_end, context)
++                f = torch.minimum(f + 1, clip_end)
++                truncated = (f >= clip_end).float()
++                total = total + tr.cfg.gamma**t * survival * live * reward.float()
++                survival = survival * (1.0 - done.float())
++                bootstrap = live if t == horizon - 1 else truncated * live
++                total = total + tr.cfg.gamma ** (t + 1) * survival * bootstrap * _value(tr, critic_obs)
++                live = live * (1.0 - truncated)
++        scores[i : i + n] = total[:n]
++    return scores / tr.value_max
++
++
++def refresh_hard_bins(tr, fraction: float, horizon: int, falls: bool = False, score: str = "imagined") -> dict[str, float]:
++    """Point the sampler's hard share at the lowest ``fraction`` of the bins it may reset to.
++
++    ``score`` "imagined" ranks bins by imagined return over ``horizon`` steps (0: the critic alone); "falls" by real
++    failure rate (``ReturnBasedSampler.fall_rates``), highest first, with nothing else changed. With ``falls`` the hard
++    set also takes every bin where a real episode fell since the last refresh, so a fall the models do not predict
++    still gets practiced."""
++    sampler, m = tr.env.sampler, tr.env.motions
++    if tr.iteration == 0:  # nothing has been trained yet, so the hard share stays uniform until the first real refresh
++        sampler.take_fall_bins()  # drop the warmup's falls
++        sampler.fall_rates(decay=0.0)
++        sampler.set_hard_bins(sampler.eligible_bins)
++        return {"bins": float(sampler.eligible_bins.numel())}
++    last = torch.minimum(m.bin_end, sampler.last_reset_frame)
++    bins = sampler.eligible_bins[(m.bin_start[sampler.eligible_bins] < m.clip_end[m.frame_clip[m.bin_start[sampler.eligible_bins]]])]
++    frames = (m.bin_start[bins] + last[bins]) // 2
++    if score == "falls":
++        scores = -sampler.fall_rates()[bins]  # negated, so the lowest are the most failing
++    else:
++        scores = imagined_scores(tr, frames, horizon, tr.cfg.hard_batch)
++    low = scores.topk(max(1, int(fraction * bins.numel())), largest=False).indices
++    hard = bins[low]
++    info = {"bins": float(low.numel()), "score_all": float(scores.mean()), "score_hard": float(scores[low].mean()),
++            "cut": float(scores[low].max())}
++    fell = sampler.take_fall_bins()
++    if falls:
++        in_hard = torch.zeros(m.num_bins, dtype=torch.bool, device=hard.device)
++        in_hard[hard] = True
++        score = torch.full((m.num_bins,), float("nan"), device=scores.device)
++        score[bins] = scores
++        new = fell[~in_hard[fell]]
++        hard = torch.cat((hard, new))
++        info.update(fall_bins=float(fell.numel()), fall_new=float(new.numel()),
++                    score_fall=float(score[fell].nanmean()) if fell.numel() else float("nan"))
++    sampler.set_hard_bins(hard)
++    return info
+diff -ruN a/supermimic/wm/trainer.py b/supermimic/wm/trainer.py
+--- a/supermimic/wm/trainer.py
++++ b/supermimic/wm/trainer.py
+@@ -30,6 +30,7 @@
+ from RLAlg.utils import set_seed_everywhere
+ 
+ from supermimic.envs import G1TrackingEnv, G1TrackingEnvCfg
++from supermimic.wm.amortized import refresh_hard_bins
+ from supermimic.ppo.model import Critic, context_scales, critic_observation_dim, fixed_scale, goal_scales, proprio_scales
+ from supermimic.wm.dynamics import WorldModel
+ from supermimic.wm.policy import Policy
+@@ -87,6 +88,17 @@
+     # schedule
+     lr_decay_iterations: int = 250_000
+     lr_final_ratio: float = 0.03
++    # reset sampling from the models: lowest fraction of all bins by imagined return, refreshed every so many iterations
++    hard_refresh: int = 0
++    hard_fraction: float = 0.02
++    hard_horizon: int = 32
++    hard_batch: int = 4096                  # bins scored at once in a refresh, apart from the imagination batch
++    hard_falls: bool = False  # the hard set also takes the bins where real episodes fell
++    hard_score: str = "imagined"            # or "falls": rank bins by real failure rate instead of the models
++    # eval-only moving averages of the policy weights, one per time constant in iterations, from policy_ema_start on;
++    # each checkpoint is also saved with every average in place of the policy (model_<i>_ema<tau>.pt), training unchanged
++    policy_ema: tuple[int, ...] = ()
++    policy_ema_start: int = 0
+ 
+ 
+ class Trainer:
+@@ -149,6 +161,7 @@
+         self.global_step = 0
+         self.iteration = 0
+         self._collect_credit = 0.0
++        self._policy_ema: dict[int, list[torch.Tensor]] = {}
+         self.episode_return = torch.zeros(self.num_envs, device=self.device)
+         self.episode_length = torch.zeros(self.num_envs, device=self.device)
+         self.use_wandb = use_wandb
+@@ -393,7 +406,12 @@
+         warmup = defaultdict(list)
+         self.collect(self.cfg.warmup_steps, warmup)
+         metrics, timings = defaultdict(list), defaultdict(float)
+-        for _ in range(iterations):
++        for step in range(iterations):
++            if self.cfg.hard_refresh and step % self.cfg.hard_refresh == 0:
++                t0 = time.time()
++                info = refresh_hard_bins(self, self.cfg.hard_fraction, self.cfg.hard_horizon, self.cfg.hard_falls,
++                                         self.cfg.hard_score)
++                print(f"hard bins @{self.iteration}: {time.time() - t0:.0f} s, " + " ".join(f"{k}={v:.4f}" for k, v in info.items()), flush=True)
+             self._collect_credit += 1.0 / self.cfg.utd_ratio
+             steps = int(self._collect_credit)
+             self._collect_credit -= steps
+@@ -411,6 +429,7 @@
+             for s in self.schedulers:
+                 s.step()
+             self.iteration += 1
++            self._update_policy_ema()
+             if self.iteration % log_interval == 0:
+                 self.log(metrics, {k: v / log_interval for k, v in timings.items()})
+                 metrics, timings = defaultdict(list), defaultdict(float)
+@@ -418,10 +437,22 @@
+                 self.save(self.log_dir / f"model_{self.iteration}.pt")
+         self.save(self.log_dir / "model_final.pt")
+ 
++    @torch.no_grad()
++    def _update_policy_ema(self):
++        if not self.cfg.policy_ema or self.iteration < self.cfg.policy_ema_start:
++            return
++        params = [p.detach() for p in self.policy.parameters()]
++        if not self._policy_ema:
++            self._policy_ema = {tau: [p.clone() for p in params] for tau in self.cfg.policy_ema}
++            return
++        for tau, ema in self._policy_ema.items():
++            torch._foreach_lerp_(ema, params, 1.0 / tau)
++
+     # ------------------------------------------------------------------ checkpoints
+ 
+     def save(self, path):
+-        torch.save({
++        path = Path(path)
++        ckpt = {
+             "algorithm": self.algorithm_name,
+             "policy": self.policy.state_dict(),
+             "critic": self.critic.state_dict(),
+@@ -432,8 +463,14 @@
+             "global_step": self.global_step,
+             "cfg": asdict(self.cfg),
+             "sampler": {k: getattr(self.env.sampler, k) for k in ("bin_score", "bin_visits", "past_weight")},
+-        }, path)
++        }
++        torch.save(ckpt, path)
+         print(f"Saved checkpoint to {path}")
++        names = [n for n, _ in self.policy.named_parameters()]
++        for tau, ema in self._policy_ema.items():
++            policy = dict(ckpt["policy"])
++            policy.update(zip(names, ema))
++            torch.save({**ckpt, "policy": policy, "policy_ema": tau}, path.with_name(f"{path.stem}_ema{tau}{path.suffix}"))
+ 
+     def load(self, path):
+         ckpt = torch.load(path, map_location=self.device)
+diff -ruN a/tests/test_sampler.py b/tests/test_sampler.py
+--- a/tests/test_sampler.py
++++ b/tests/test_sampler.py
+@@ -0,0 +1,148 @@
++"""Return-based reset sampling on a small fake library. No GPU. Run: pytest tests/test_sampler.py"""
++
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from supermimic.motion.sampler import ReturnBasedSampler
++
++FRAMES_PER_BIN = 50
++
++
++def library(lengths):
++    lengths = torch.tensor(lengths)
++    bins = (lengths + FRAMES_PER_BIN - 1) // FRAMES_PER_BIN
++    clip_start = torch.cumsum(lengths, 0) - lengths
++    bin_clip = torch.repeat_interleave(torch.arange(len(lengths)), bins)
++    first_bin = torch.cumsum(bins, 0) - bins
++    bin_start = clip_start[bin_clip] + (torch.arange(int(bins.sum())) - first_bin[bin_clip]) * FRAMES_PER_BIN
++    clip_end = clip_start + lengths - 1
++    frame_clip = torch.repeat_interleave(torch.arange(len(lengths)), lengths)
++    local = torch.arange(int(lengths.sum())) - clip_start[frame_clip]
++    return SimpleNamespace(device="cpu", num_bins=int(bins.sum()), bin_start=bin_start, clip_end=clip_end,
++                           bin_end=(bin_start + FRAMES_PER_BIN - 1).minimum(clip_end[bin_clip]), clip_length=lengths,
++                           frame_clip=frame_clip, frame_bin=first_bin[frame_clip] + local // FRAMES_PER_BIN)
++
++
++def make(lengths=(101, 151, 120, 30), **kwargs):
++    lib = library(lengths)
++    return lib, ReturnBasedSampler(lib, 4, 0.1, **kwargs)
++
++
++def test_no_reset_near_the_clip_end():
++    lib, s = make(min_frames_left=50)
++    s.bin_score[:] = 0.9
++    s.bin_score[~s.eligible] = 0.0                                     # a tail that would draw the whole softmax
++    frames = s.sample_frames(50_000)
++    left = lib.clip_end[lib.frame_clip[frames]] - frames
++    assert (left >= (lib.clip_length[lib.frame_clip[frames]] // 2).clamp_max(50)).all()
++    assert s.softmax_weights()[~s.eligible].sum() == 0.0
++    allowed = sum(int(s.last_reset_frame[s.lib.frame_clip[s.lib.bin_start] == c].max() - s.lib.clip_end[c] + s.lib.clip_length[c])
++                  for c in range(4))
++    assert frames.unique().numel() == allowed                          # every allowed frame is reachable
++
++
++def test_short_clip_keeps_its_first_half():
++    lib, s = make(min_frames_left=50)
++    frames = s.sample_frames(50_000)
++    short = frames[lib.frame_clip[frames] == 3]
++    start = lib.clip_end[3] - 29
++    assert short.numel() > 0 and short.max() == start + 14 and short.min() == start
++
++
++def test_defaults_allow_every_frame():
++    lib, s = make()
++    assert s.eligible.all()
++    assert (s.last_reset_frame >= lib.bin_end).all()
++
++
++def close_window(s, env_bin, score):
++    s.begin(torch.tensor([0]), s.lib.bin_start[torch.tensor([env_bin])])
++    done = torch.tensor([True, False, False, False])
++    s.update(torch.full((4,), score * s._gmax(torch.tensor(1)).item()), torch.zeros(4, dtype=bool), done,
++             s.lib.bin_start[torch.tensor([env_bin] * 4)])
++
++
++def test_average_visits_is_a_mean_then_an_ema():
++    _, s = make(average_visits=True)
++    for k, x in enumerate((0.2, 0.8, 0.5, 0.1)):
++        close_window(s, 0, x)
++    assert abs(s.bin_score[0].item() - 0.4) < 1e-5                     # mean of the four windows
++    s.bin_visits[0] = 100.0
++    before = s.bin_score[0].item()
++    close_window(s, 0, 1.0)
++    assert abs(s.bin_score[0].item() - (0.9 * before + 0.1)) < 1e-5
++
++
++def test_default_update_is_the_ema():
++    _, s = make()
++    close_window(s, 0, 0.2)
++    close_window(s, 0, 1.0)
++    assert abs(s.bin_score[0].item() - 0.28) < 1e-5
++
++
++def test_hard_bins_replace_softmax_and_stay_inside():
++    lib = library([120, 300, 75, 260])
++    s = ReturnBasedSampler(lib, 4, 0.1, mix=(0.0, 1.0, 0.0), min_frames_left=50)
++    s.bin_score[:] = torch.rand(s.bin_score.numel())
++    s.set_hard_bins(torch.tensor([1, 5]))
++    f = s.sample_frames(2000)
++    assert set(lib.frame_bin[f].tolist()) <= {1, 5}
++    assert (s.past_weight[[1, 5]] > 0).all() and s.past_weight.sum() == pytest.approx(1.0)
++
++
++def test_all_eligible_bins_work_as_a_hard_set_from_a_fresh_sampler():
++    lib, s = make(min_frames_left=50)
++    s.set_hard_bins(s.eligible_bins)
++    assert s.past_weight[s.eligible_bins].sum() == pytest.approx(1.0)
++    frames = s.sample_frames(4096)
++    assert (lib.frame_bin[frames].unique()[:, None] == s.eligible_bins).any(1).all()
++
++
++def test_uniform_mix_ignores_scores():
++    lib = library([120, 300, 75, 260])
++    s = ReturnBasedSampler(lib, 4, 0.1, mix=(1.0, 0.0, 0.0), min_frames_left=50)
++    s.bin_score[:] = 1.0
++    s.bin_score[0] = 0.0
++    bins = lib.frame_bin[s.sample_frames(4000)]
++    assert (bins == 0).float().mean() < 0.2
++
++
++def test_a_fall_is_credited_before_it_inside_the_clip_and_its_reset_range():
++    lib, s = make(min_frames_left=50)                                  # clip 1: frames 101..251, bins 3..6, resets up to 201
++    frames = torch.tensor([180, 110, 250, 300])
++    terminated = torch.tensor([True, True, True, False])
++    s.update(torch.zeros(4), terminated, torch.zeros(4, dtype=torch.bool), frames)
++    assert s.fall_frames(frames).tolist() == [155, 101, 201, 275]
++    assert s.falls.sum() == 3.0
++    assert s.take_fall_bins().tolist() == [3, 4, 5]
++    assert s.take_fall_bins().numel() == 0 and s.falls.sum() == 0.0
++
++
++def test_fall_bins_join_a_hard_set_and_stay_eligible():
++    lib, s = make(min_frames_left=50)
++    s.update(torch.zeros(4), torch.ones(4, dtype=torch.bool), torch.zeros(4, dtype=torch.bool), lib.clip_end[lib.frame_clip[torch.tensor([60, 240, 360, 390])]])
++    fell = s.take_fall_bins()
++    assert s.eligible[fell].all() and fell.numel() == 4
++    s.set_hard_bins(torch.cat((s.eligible_bins[:1], fell)).unique())
++    frames = s.sample_frames(20_000)
++    left = lib.clip_end[lib.frame_clip[frames]] - frames
++    assert (left >= (lib.clip_length[lib.frame_clip[frames]] // 2).clamp_max(50)).all()
++
++
++def test_fall_rates_rank_falls_then_the_least_practiced_and_decay():
++    lib, s = make(min_frames_left=50)                                  # bins: clip 0 0..2, clip 1 3..6, clip 2 7..9, clip 3 10
++    step = lambda frames, fell: s.update(torch.zeros(4), torch.tensor(fell), torch.zeros(4, dtype=torch.bool), torch.tensor(frames))
++    for _ in range(99):
++        step([10, 160, 380, 10], [False] * 4)
++    step([10, 160, 380, 180], [False, True, False, False])            # one fall in bin 3 and a first step in bin 4
++    assert s.exposure[[0, 3, 4, 10]].tolist() == [199.0, 100.0, 1.0, 100.0] and s.fall_count.sum() == 1.0
++    rate = s.fall_rates(prior_steps=50.0, decay=0.5)
++    mean = 1.0 / 400.0
++    assert rate[3] == pytest.approx((1 + 50 * mean) / 150) and rate[0] == pytest.approx(50 * mean / 249)
++    assert rate[3] > rate[4] > rate[10] > rate[0]                    # the fall first, then the least practiced
++    assert rate[2] == pytest.approx(mean)                             # a bin never reached sits at the mean
++    assert s.exposure[0] == 99.5 and s.fall_count[3] == 0.5
++    s.fall_rates(decay=0.0)
++    assert s.exposure.sum() == 0.0 and s.fall_count.sum() == 0.0

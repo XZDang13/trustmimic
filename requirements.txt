@@ -1,0 +1,17 @@
+# What scripts/train.py and scripts/benchmark.py need, at the versions the results so far were made with
+# (python 3.12). Install with:  pip install -r requirements.txt
+--extra-index-url https://download.pytorch.org/whl/cu130
+torch==2.11.0
+numpy==2.3.1
+warp-lang==1.13.0
+newton==1.2.0
+newton-actuators==0.1.0
+newton-usd-schemas==0.2.0
+mujoco==3.8.0
+mujoco-warp==3.8.0.3
+usd-exchange==2.3.0
+rerun-sdk==0.31.4
+scipy==1.17.0
+trimesh==4.11.1
+wandb==0.17.9
+tensorboard==2.20.0

@@ -1,0 +1,10 @@
+[project]
+name = "trustmimic"
+version = "0.0.1"
+description = "First-order policy optimization through a learned world model for motion tracking: a cap on each rollout's gradient, starts drawn by it, and a model-ranked reset sampler, built on supermimic"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = ["supermimic", "torch"]
+
+[tool.setuptools.packages.find]
+include = ["trustmimic*"]
