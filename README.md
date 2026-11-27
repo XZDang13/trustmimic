@@ -24,20 +24,24 @@ performed in training. Three seeds per method, 25,000 iterations, on an RTX 6000
 
 | | SuperMimic | TrustMimic |
 |---|---|---|
-| Normalized test return | 0.953 | **0.967** |
-| Lowest 1% of test clips | 0.65 | **0.76** |
-| Clips failing throughout | 15–18 | **7–10** |
-| Hours to SuperMimic's final return | 2.4–2.6 | **1.2** |
+| Normalized test return | 0.948 | **0.960** |
+| Lowest 1% of test clips | 0.64 | **0.75** |
+| Clips failing throughout | 14–19 | **3–7** |
+| Hours to SuperMimic's final return | 2.5–2.6 | **1.2–1.3** |
 
-On LAFAN1 (Unitree's 29-dof retarget, trained and evaluated on the same 40 clips), TrustMimic reaches 0.935 against
-SuperMimic's 0.906.
+On LAFAN1 (Unitree's 29-dof retarget, trained and evaluated on the same 40 clips), TrustMimic reaches 0.872 against
+SuperMimic's 0.840.
+
+These are the runs made with `TAG=v2` (see [Reproducing the experiments](#reproducing-the-experiments)), whose network
+inputs and velocity reward follow the authors' released SuperMimic code.
 
 The 15,000-iteration ablation (`python runs/full/compare.py --iterations 15000`), three seeds per arm:
 
 - The cap gives most of the mean.
 - The model-ranked resets give the tail.
-- The start draw adds little at this scale.
-- Doubling SuperMimic's learning rate alone gives about a third of the gain and leaves its failing clips unchanged.
+- The start draw adds little at this scale; what it adds is mostly early in training.
+- Doubling SuperMimic's learning rate alone gives about a seventh of the gain and leaves its failing clips about where
+  they were.
 
 ## Setup
 
@@ -99,14 +103,23 @@ Every arm of the comparisons is a set of letters, defined in `runs/arms.sh`:
 | `d` | SuperMimic at twice the learning rate |
 | `hs` | TrustMimic's horizon, batch and learning rate without the cap |
 
+The paper's results are the runs made with `TAG=v2`, which puts them in `runs/full/<dof>[_<set>]_v2`. The tag only
+names the directory: the patch in `runs/sampler/` now always gives the inputs of the released SuperMimic code, and
+`TAG=v2` keeps these runs apart from earlier ones, in which the policy also saw the reference root's position
+relative to the robot and the critic the previous action.
+
 ```bash
-./runs/full/run.sh qs 0                                   # train and benchmark one run -> runs/full/29dof/qs
-ITERATIONS=15000 ./runs/full/run.sh xs 1                  # an ablation run
-ROBOT=g1_23dof ./runs/full/run.sh qs                      # the 23-dof robot
-SET=lafan ITERATIONS=15000 ./runs/full/run.sh qs          # LAFAN1
-python runs/full/compare.py                               # tables, paired differences with intervals, speed
-python runs/full/compare.py --iterations 15000            # the ablation
+TAG=v2 ./runs/full/run.sh qs 0                                      # train and benchmark one run -> runs/full/29dof_v2/qs
+TAG=v2 ITERATIONS=15000 ./runs/full/run.sh xs 1                     # an ablation run
+TAG=v2 ROBOT=g1_23dof ./runs/full/run.sh qs                         # the 23-dof robot
+TAG=v2 SET=lafan ITERATIONS=15000 ./runs/full/run.sh qs             # LAFAN1
+python runs/full/compare.py --tag v2                                # tables, paired differences with intervals, speed
+python runs/full/compare.py --tag v2 --iterations 15000             # the ablation
+python runs/full/compare.py --tag v2 --robot 23dof                  # the 23-dof robot
+python runs/full/compare.py --tag v2 --set lafan --iterations 15000 # LAFAN1
 ```
+
+A queue item can set these variables for itself, before a slash: `./runs/full/queue.sh TAG=v2/qs:1 SET=lafan,TAG=v2/base:0:15000`.
 
 To train on rented GPUs and benchmark at home, use the scripts in `runs/full/`:
 
