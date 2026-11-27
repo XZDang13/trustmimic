@@ -8,7 +8,7 @@
 # picked up complete the next time. Then, here:   BENCH_ONLY=1 ./runs/full/queue.sh qs base:1 ...   or follow.sh.
 src=$1; shift
 [ -n "$src" ] || { echo "usage: $0 user@host:path/to/trustmimic [run directory names ...]"; exit 1; }
-ROBOT=${ROBOT:-g1_29dof}; dof=${ROBOT#g1_}${SET:+_$SET}; FINALS=${FINALS:-15000 25000 50000 $ITERATIONS}; EMA_START=${EMA_START:-5000}; SAVE=${SAVE:-1000}
+ROBOT=${ROBOT:-g1_29dof}; dof=${ROBOT#g1_}${SET:+_$SET}${TAG:+_$TAG}; FINALS=${FINALS:-15000 25000 50000 $ITERATIONS}; EMA_START=${EMA_START:-5000}; SAVE=${SAVE:-1000}
 mkdir -p runs/full/$dof
 filter=(--exclude='model_final*' --exclude='/*/*/' --include='*/' --include='train.log' --include='timing.txt' --include='iterations.txt' --include='model_*_ema1000.pt')
 for i in $FINALS; do filter+=(--include="model_$i.pt" --include="model_${i}_start.pt"); done

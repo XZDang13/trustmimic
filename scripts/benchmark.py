@@ -16,12 +16,11 @@ Written to --out as per-bin and per-clip tensors (``clip_return`` and ``failed``
 """
 
 import argparse
-from dataclasses import fields
 
 import torch
 
-from supermimic.eval import checkpoint_robot, eval_env_cfg
-from supermimic.wm.trainer import SuperMimicCfg, Trainer
+from supermimic.eval import checkpoint_cfg, checkpoint_robot, eval_env_cfg
+from supermimic.wm.trainer import Trainer
 
 GAMMA = 0.99
 
@@ -147,8 +146,7 @@ def main():
     args = p.parse_args()
 
     ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
-    known = {f.name for f in fields(SuperMimicCfg)}
-    cfg = SuperMimicCfg(**{k: v for k, v in ckpt["cfg"].items() if k in known})
+    cfg = checkpoint_cfg(ckpt)
     cfg.compile, cfg.buffer_steps = False, 16
     env_cfg = eval_env_cfg(args.motions, args.num_envs, robot=checkpoint_robot(args.checkpoint))
     tr = Trainer(env_cfg, cfg, log_dir="/tmp/diag_difficulty")

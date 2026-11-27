@@ -124,7 +124,7 @@ The earlier experiments on a 15% subset of the 23-dof library are in `runs/combo
 | `trustmimic/trainer.py` | `TrustMimicCfg`, `TrustMimicTrainer`: SuperMimic's trainer with the cap, the start draw and its table |
 | `scripts/` | training (`train.py`), the benchmark (`benchmark.py`) and data preparation (`split_library.py`, `pack_lafan.py`, `train_subset.py`, `eval_subset.py`) |
 | `runs/arms.sh`, `runs/full/`, `runs/combo/` | the experiments: arms, run and queue scripts, comparisons |
-| `runs/sampler/supermimic.patch` | the reset sampler and policy averages, as a patch to SuperMimic `ed8f2d4` |
+| `runs/sampler/supermimic.patch` | the reset sampler, the policy averages, and the network inputs and velocity reward of the authors' SuperMimic code, as a patch to SuperMimic `ed8f2d4` |
 | `tests/` | unit tests of the cap and the start draw |
 
 ## License

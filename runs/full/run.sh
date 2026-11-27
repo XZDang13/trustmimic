@@ -15,6 +15,7 @@
 #      every CURVE_STEP (1,000) iterations                                                     (CURVE=0 skips it)
 # TRAIN_ONLY=1 stops after training and BENCH_ONLY=1 skips it, so a rented machine can train and another benchmark the
 # checkpoints fetched from it (runs/full/fetch.sh); a checkpoint that is not there yet is passed over. PRUNE=1 deletes, at the end, every checkpoint before the last whose benchmark is done.
+# TAG=v2 puts the runs in runs/full/<dof>[_<set>]_v2 instead, apart from earlier ones of the same arms.
 # EXTRA_FLAGS adds flags of scripts/train.py to the arm's, with NAME in place of the arm in the directory.
 # Training launches the compiled kernels from C++ (torch.compile's cpp_wrapper; CPP_WRAPPER=0 turns it off): on a
 # machine whose CPU is slow per core the method's many small kernels are otherwise bound by Python launch overhead.
@@ -37,7 +38,7 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PYTHONPATH=$CODE:$PWD:${
 flags=$(arm_flags $arm) || { [ -n "$BENCH_ONLY" ] || exit 1; }   # benchmarks need no flags, so a NAME is fine there
 flags="$flags ${EXTRA_FLAGS:-}"
 for f in $TRAIN $TEST; do [ -f $f ] || { echo "missing $f"; exit 1; }; done
-d=runs/full/$dof${SET:+_$SET}/${NAME:-$arm}; [ "$seed" = 0 ] || d=${d}_s$seed
+d=runs/full/$dof${SET:+_$SET}${TAG:+_$TAG}/${NAME:-$arm}; [ "$seed" = 0 ] || d=${d}_s$seed
 mkdir -p $d/test $d/train
 # a run's length is kept with it, so a machine that only benchmarks it need not be told
 [ -n "$BENCH_ONLY" ] && [ -z "$asked" ] && [ -f $d/iterations.txt ] && ITERATIONS=$(cat $d/iterations.txt)

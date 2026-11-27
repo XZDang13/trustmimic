@@ -5,7 +5,7 @@
 #   RSH="ssh -F runs/full/pods.ssh_config" setsid nohup ./runs/full/stop_when_fetched.sh pod-a pod-b > runs/full/stop_pods.out 2>&1 &
 # Checks every WAIT (20) minutes; DRY=1 says what it would do and stops nothing. The pod stops itself with
 # runpodctl and its own key; a stop clears its container disk.
-RSH=${RSH:-ssh}; ROBOT=${ROBOT:-g1_29dof}; dof=${ROBOT#g1_}${SET:+_$SET}; FINALS=${FINALS:-15000 25000 50000 $ITERATIONS}
+RSH=${RSH:-ssh}; ROBOT=${ROBOT:-g1_29dof}; dof=${ROBOT#g1_}${SET:+_$SET}${TAG:+_$TAG}; FINALS=${FINALS:-15000 25000 50000 $ITERATIONS}
 EMA_START=${EMA_START:-5000}; SAVE=${SAVE:-1000}; dir=${POD_DIR:-/workspace/trustmimic}
 pending=("$@"); [ ${#pending[@]} -gt 0 ] || { echo "usage: $0 <ssh host> ..."; exit 1; }
 declare -A tries

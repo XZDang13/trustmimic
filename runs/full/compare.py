@@ -56,12 +56,13 @@ def main():
     p.add_argument("arms", nargs="*")
     p.add_argument("--robot", default="29dof")
     p.add_argument("--set", default="", help="another motion set (run.sh SET): runs in runs/full/<robot>_<set>, clips of data/motions/<set>_<robot>.npz")
+    p.add_argument("--tag", default="", help="run.sh TAG: the runs are in runs/full/<robot>[_<set>]_<tag>")
     p.add_argument("--iterations", type=int, default=25000)
     p.add_argument("--save", type=int, default=1000)
     p.add_argument("--base", default="base")
     p.add_argument("--snapshots", type=int, default=6, help="how many of the last snapshots are averaged")
     args = p.parse_args()
-    R = f"runs/full/{args.robot}{'_' + args.set if args.set else ''}/"
+    R = f"runs/full/{args.robot}{'_' + args.set if args.set else ''}{'_' + args.tag if args.tag else ''}/"
     snaps = [f"{i}_ema1000" for i in range(args.iterations - (args.snapshots - 1) * args.save, args.iterations + 1, args.save)]
     lib = f"data/motions/{args.set}_{args.robot}.npz" if args.set else f"data/motions/bones_seed_test_{args.robot}.npz"
     motion = np.load(lib, allow_pickle=True)["clip_motion"]

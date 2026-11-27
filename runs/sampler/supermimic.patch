@@ -253,6 +253,88 @@ diff -ruN a/supermimic/envs/g1_tracking_env.py b/supermimic/envs/g1_tracking_env
          )
  
      # ------------------------------------------------------------------ build
+diff -ruN a/supermimic/envs/tracking.py b/supermimic/envs/tracking.py
+--- a/supermimic/envs/tracking.py
++++ b/supermimic/envs/tracking.py
+@@ -51,7 +51,11 @@
+ 
+ 
+ def tracking_errors(bodies, ref_bodies, anchor_idx, tracked_idx):
+-    """Squared errors of the exp(-err / std^2) tracking terms, each (N,)."""
++    """Squared errors of the exp(-err / std^2) tracking terms, each (N,).
++
++    Body targets are re-anchored at the robot's anchor (xy and yaw) and body velocity targets turned by the same yaw,
++    so a heading offset costs only the anchor orientation term.
++    """
+     pos, quat, lin_vel, ang_vel = bodies
+     rpos, rquat, rlin_vel, rang_vel = ref_bodies
+     a, t = anchor_idx, tracked_idx
+@@ -61,12 +65,13 @@
+     delta_ori = yaw_quat(quat_mul(quat[:, a], quat_conj(rquat[:, a])))[:, None].expand(-1, len(t), -1)
+     rel_pos = delta_pos[:, None] + quat_apply(delta_ori, rpos[:, t] - rpos[:, a : a + 1])
+     rel_quat = quat_mul(delta_ori, rquat[:, t])
++    rel_lin_vel, rel_ang_vel = quat_apply(delta_ori, rlin_vel[:, t]), quat_apply(delta_ori, rang_vel[:, t])
+ 
+     return {
+         "body_pos": ((rel_pos - pos[:, t]) ** 2).sum(-1).mean(-1),
+         "body_ori": quat_error_sq(rel_quat, quat[:, t]).mean(-1),
+-        "body_lin_vel": ((rlin_vel[:, t] - lin_vel[:, t]) ** 2).sum(-1).mean(-1),
+-        "body_ang_vel": ((rang_vel[:, t] - ang_vel[:, t]) ** 2).sum(-1).mean(-1),
++        "body_lin_vel": ((rel_lin_vel - lin_vel[:, t]) ** 2).sum(-1).mean(-1),
++        "body_ang_vel": ((rel_ang_vel - ang_vel[:, t]) ** 2).sum(-1).mean(-1),
+         "anchor_pos": ((rpos[:, a] - pos[:, a]) ** 2).sum(-1),
+         "anchor_ori": quat_error_sq(rquat[:, a], quat[:, a]),
+     }
+diff -ruN a/supermimic/eval.py b/supermimic/eval.py
+--- a/supermimic/eval.py
++++ b/supermimic/eval.py
+@@ -12,7 +12,7 @@
+ from supermimic.envs import G1TrackingEnvCfg
+ from supermimic.envs.g1_tracking_env import env_dims
+ from supermimic.robots import g1
+-from supermimic.ppo.model import Actor
++from supermimic.ppo.model import Actor, sees_prev_action, sees_root_pos
+ from supermimic.ppo.trainer import PPOCfg
+ from supermimic.wm.policy import Policy
+ from supermimic.wm.trainer import SuperMimicCfg
+@@ -45,6 +45,18 @@
+     raise SystemExit(f"checkpoint not found: {path}\nmost recent checkpoints:\n{listing}")
+ 
+ 
++def checkpoint_cfg(ckpt) -> SuperMimicCfg:
++    """The SuperMimicCfg a checkpoint was trained with. Fields SuperMimicCfg lacks are ignored, and whether the policy
++    reads the reference root position and the critic the previous action comes from their weights, since checkpoints
++    from before those options read them."""
++    known = {f.name for f in fields(SuperMimicCfg)}
++    cfg = SuperMimicCfg(**{k: v for k, v in ckpt["cfg"].items() if k in known})
++    dims = env_dims(g1.ROBOTS[ckpt.get("robot", "g1_29dof")].num_joints)
++    cfg.policy_root_pos = sees_root_pos(ckpt["policy"], dims["GOAL_FRAME_DIM"])
++    cfg.critic_prev_action = sees_prev_action(ckpt["critic"], dims, G1TrackingEnvCfg.future_frames)
++    return cfg
++
++
+ def load_policy(path, env_cfg, device):
+     """Deterministic action function obs -> action for a PPO-Sim or SuperMimic checkpoint.
+ 
+@@ -55,14 +67,14 @@
+     d = env_dims(g1.ROBOTS[env_cfg.robot].num_joints)
+     dims = (env_cfg.history_len, d["PROPRIO_DIM"], env_cfg.future_frames, d["GOAL_FRAME_DIM"], d["NUM_ACTIONS"])
+     if "policy" in ckpt:
+-        known = {f.name for f in fields(SuperMimicCfg)}
+-        cfg = SuperMimicCfg(**{k: v for k, v in ckpt["cfg"].items() if k in known})
+-        policy = Policy(*dims, cfg.encoder_dims, cfg.decoder_dims, cfg.latent_dim, NormPosition[cfg.norm_position])
++        cfg = checkpoint_cfg(ckpt)
++        policy = Policy(*dims, cfg.encoder_dims, cfg.decoder_dims, cfg.latent_dim, NormPosition[cfg.norm_position],
++                        cfg.policy_root_pos)
+         policy.load_state_dict(ckpt["policy"])
+         return policy.to(device).eval()
+     cfg = PPOCfg(**ckpt["ppo_cfg"])
+     actor = Actor(*dims, cfg.encoder_dims, cfg.decoder_dims, cfg.latent_dim, NormPosition[cfg.norm_position],
+-                  cfg.init_std).to(device)
++                  cfg.init_std, sees_root_pos(ckpt["actor"], d["GOAL_FRAME_DIM"])).to(device)
+     actor.load_state_dict(ckpt["actor"])
+     actor.eval()
+     return lambda obs: actor(obs).mean
 diff -ruN a/supermimic/motion/sampler.py b/supermimic/motion/sampler.py
 --- a/supermimic/motion/sampler.py
 +++ b/supermimic/motion/sampler.py
@@ -394,6 +476,163 @@ diff -ruN a/supermimic/motion/sampler.py b/supermimic/motion/sampler.py
      def stats(self) -> dict[str, float]:
          visited = self.bin_visits > 0
          return {
+diff -ruN a/supermimic/ppo/model.py b/supermimic/ppo/model.py
+--- a/supermimic/ppo/model.py
++++ b/supermimic/ppo/model.py
+@@ -1,9 +1,11 @@
+ """PPO-Sim networks, sized as SuperMimic's Table A.4 so the baseline matches its policy.
+ 
+ Actor: motion encoder over the K future reference frames -> tanh latent z (32), then a
+-decoder over z and the last H noisy proprioceptive frames -> Gaussian action.
+-Critic: MLP over privileged inputs (noise-free proprioception, root height and velocity,
+-goal, sim context xi).
++decoder over z and the last H noisy proprioceptive frames -> Gaussian action. The encoder leaves out
++the reference root position (relative to the robot's root), which a robot without a position estimate
++cannot read; the critic keeps it.
++Critic: MLP over privileged inputs (noise-free proprioception without the previous action, root height
++and velocity, goal, sim context xi).
+ 
+ Running observation normalizers live inside the modules, so a checkpoint carries them.
+ """
+@@ -52,50 +54,83 @@
+     normalizer.var.copy_(std.square())
+ 
+ 
+-def proprio_scales(j: int) -> list[tuple[int, float]]:
+-    return [(j, 0.5), (j, 3.0), (3, 1.0), (3, 1.0), (j, 1.0)]        # q, qd, angular velocity, gravity, prev action
++def proprio_scales(j: int, prev_action: bool = True) -> list[tuple[int, float]]:
++    action = [(j, 1.0)] if prev_action else []
++    return [(j, 0.5), (j, 3.0), (3, 1.0), (3, 1.0), *action]         # q, qd, angular velocity, gravity, prev action
+ 
+ 
+-def goal_scales(j: int) -> list[tuple[int, float]]:
+-    return [(j, 0.5), (j, 3.0), (3, 0.2), (6, 1.0)]                  # q, qd, relative root position, orientation
++def goal_scales(j: int, root_pos: bool = True) -> list[tuple[int, float]]:
++    position = [(3, 0.2)] if root_pos else []
++    return [(j, 0.5), (j, 3.0), *position, (6, 1.0)]                 # q, qd, relative root position, orientation
+ 
+ 
+ def context_scales(j: int) -> list[tuple[int, float]]:
+     return [(1, 1.0), (j, 0.02), (3, 0.05)]                          # friction, joint offset, torso CoM offset
+ 
+ 
+-def critic_observation(obs: dict[str, torch.Tensor]) -> torch.Tensor:
+-    """Privileged critic input (800,) built from the env's observation dict."""
+-    state = obs["state"]
++def critic_observation(obs: dict[str, torch.Tensor], prev_action: bool = False) -> torch.Tensor:
++    """Privileged critic input (771,) built from the env's observation dict; with ``prev_action`` (800,)."""
++    state, proprio = obs["state"], obs["proprio"]
++    if not prev_action:
++        proprio = proprio[..., : 2 * ((state.shape[-1] - 13) // 2) + 6]          # q, qd, angular velocity, gravity
+     root_height = state[:, 2:3]
+     root_lin_vel_b = quat_apply_inv(state[:, 3:7], state[:, 7:10])
+-    return torch.cat((obs["proprio"], root_height, root_lin_vel_b, obs["goal"].flatten(1), obs["context"]), dim=-1)
++    return torch.cat((proprio, root_height, root_lin_vel_b, obs["goal"].flatten(1), obs["context"]), dim=-1)
+ 
+ 
+-def critic_observation_dim(env: G1TrackingEnv) -> int:
+-    return env.PROPRIO_DIM + 4 + env.cfg.future_frames * env.GOAL_FRAME_DIM + env.CONTEXT_DIM
++def critic_observation_dim(dims: dict[str, int], future_frames: int, prev_action: bool = False) -> int:
++    """``dims`` as ``env_dims`` gives them."""
++    proprio = dims["PROPRIO_DIM"] - (0 if prev_action else dims["NUM_ACTIONS"])
++    return proprio + 4 + future_frames * dims["GOAL_FRAME_DIM"] + dims["CONTEXT_DIM"]
++
++
++def sees_prev_action(critic_state: dict[str, torch.Tensor], dims: dict[str, int], future_frames: int) -> bool:
++    """Whether a saved critic takes the previous action (checkpoints from before ``critic_prev_action``)."""
++    return critic_state["normalizer.mean"].numel() == critic_observation_dim(dims, future_frames, prev_action=True)
++
++
++def actor_goal(goal: torch.Tensor) -> torch.Tensor:
++    """``goal`` (..., 2J + 9) without the 3 relative root position dims, (..., 2J + 6)."""
++    return torch.cat((goal[..., :-9], goal[..., -6:]), dim=-1)
++
++
++def sees_root_pos(actor_state: dict[str, torch.Tensor], goal_frame_dim: int) -> bool:
++    """Whether a saved policy or actor takes the whole goal frame (checkpoints from before ``policy_root_pos``)."""
++    return actor_state["encoder.normalizer.mean"].numel() == goal_frame_dim
+ 
+ 
+ class MotionEncoder(nn.Module):
++    """Latent z of the goal window. ``frame_dim`` is the whole goal frame's; without ``root_pos`` the relative root
++    position is left out of it."""
++
+     def __init__(self, future_frames: int, frame_dim: int, hidden_dims: list[int], latent_dim: int,
+-                 norm_position: NormPosition = NormPosition.POST):
++                 norm_position: NormPosition = NormPosition.POST, root_pos: bool = False):
+         super().__init__()
++        self.root_pos = root_pos
++        if not root_pos:
++            frame_dim -= 3
+         self.normalizer = Normalizer(frame_dim, epsilon=NORM_EPS)
+         self.layers, feature_dim = make_mlp_layers(future_frames * frame_dim, hidden_dims, activate_function=nn.SiLU(),
+                                                    norm_position=norm_position)
+         self.latent = nn.Linear(feature_dim, latent_dim)
+ 
++    def select(self, goal: torch.Tensor) -> torch.Tensor:
++        return goal if self.root_pos else actor_goal(goal)
++
++    def update_normalizer(self, goal: torch.Tensor):
++        self.normalizer.update(self.select(goal))
++
+     def forward(self, goal: torch.Tensor) -> torch.Tensor:
+-        x = self.normalizer(goal).flatten(1)
++        x = self.normalizer(self.select(goal)).flatten(1)
+         return torch.tanh(self.latent(self.layers(x)))
+ 
+ 
+ class Actor(nn.Module):
+     def __init__(self, history_len: int, proprio_dim: int, future_frames: int, goal_frame_dim: int, action_dim: int,
+                  encoder_dims: list[int], decoder_dims: list[int], latent_dim: int = 32,
+-                 norm_position: NormPosition = NormPosition.POST, init_std: float = 1.0):
++                 norm_position: NormPosition = NormPosition.POST, init_std: float = 1.0, root_pos: bool = False):
+         super().__init__()
+-        self.encoder = MotionEncoder(future_frames, goal_frame_dim, encoder_dims, latent_dim, norm_position)
++        self.encoder = MotionEncoder(future_frames, goal_frame_dim, encoder_dims, latent_dim, norm_position, root_pos)
+         self.proprio_normalizer = Normalizer(proprio_dim, epsilon=NORM_EPS)
+         self.layers, feature_dim = make_mlp_layers(latent_dim + history_len * proprio_dim, decoder_dims,
+                                                    activate_function=nn.SiLU(), norm_position=norm_position)
+@@ -105,7 +140,7 @@
+ 
+     @torch.no_grad()
+     def update_normalizers(self, obs: dict[str, torch.Tensor]):
+-        self.encoder.normalizer.update(obs["goal"])
++        self.encoder.update_normalizer(obs["goal"])
+         self.proprio_normalizer.update(obs["policy"])
+ 
+     def forward(self, obs: dict[str, torch.Tensor], action: Optional[torch.Tensor] = None) -> StochasticContinuousPolicyStep:
+diff -ruN a/supermimic/ppo/trainer.py b/supermimic/ppo/trainer.py
+--- a/supermimic/ppo/trainer.py
++++ b/supermimic/ppo/trainer.py
+@@ -23,6 +23,7 @@
+ from RLAlg.utils import set_seed_everywhere
+ 
+ from supermimic.envs import G1TrackingEnv, G1TrackingEnvCfg
++from supermimic.envs.g1_tracking_env import env_dims
+ from supermimic.ppo.model import Actor, Critic, critic_observation, critic_observation_dim
+ 
+ 
+@@ -47,6 +48,7 @@
+     critic_dims: list[int] = field(default_factory=lambda: [256, 128])
+     latent_dim: int = 32
+     norm_position: str = "POST"
++    policy_root_pos: bool = False           # the actor reads the relative reference root position (the critic always does)
+ 
+ 
+ class Trainer:
+@@ -66,9 +68,10 @@
+ 
+         H, K = env_cfg.history_len, env_cfg.future_frames
+         P, G, A = self.env.PROPRIO_DIM, self.env.GOAL_FRAME_DIM, self.env.NUM_ACTIONS
+-        C = critic_observation_dim(self.env)
++        C = critic_observation_dim(env_dims(A), K)
+         norm = NormPosition[cfg.norm_position]
+-        self.actor = Actor(H, P, K, G, A, cfg.encoder_dims, cfg.decoder_dims, cfg.latent_dim, norm, cfg.init_std).to(self.device)
++        self.actor = Actor(H, P, K, G, A, cfg.encoder_dims, cfg.decoder_dims, cfg.latent_dim, norm, cfg.init_std,
++                           cfg.policy_root_pos).to(self.device)
+         self.critic = Critic(C, cfg.critic_dims, norm).to(self.device)
+         self.optimizer = torch.optim.Adam(list(self.actor.parameters()) + list(self.critic.parameters()), lr=cfg.learning_rate)
+         self.scheduler = KLAdaptiveLR(self.optimizer, cfg.desired_kl, min_lr=cfg.min_lr, max_lr=cfg.max_lr)
 diff -ruN a/supermimic/wm/amortized.py b/supermimic/wm/amortized.py
 --- a/supermimic/wm/amortized.py
 +++ b/supermimic/wm/amortized.py
@@ -490,18 +729,95 @@ diff -ruN a/supermimic/wm/amortized.py b/supermimic/wm/amortized.py
 +                    score_fall=float(score[fell].nanmean()) if fell.numel() else float("nan"))
 +    sampler.set_hard_bins(hard)
 +    return info
+diff -ruN a/supermimic/wm/policy.py b/supermimic/wm/policy.py
+--- a/supermimic/wm/policy.py
++++ b/supermimic/wm/policy.py
+@@ -2,6 +2,7 @@
+ 
+ Same motion encoder (tanh latent z, 32) and decoder sizes as the PPO-Sim actor, with a plain
+ linear action output: imagined rollouts differentiate the return with respect to the action.
++``obs["goal"]`` is the whole goal; the encoder leaves out the relative root position unless ``root_pos``.
+ """
+ 
+ from __future__ import annotations
+@@ -18,9 +19,9 @@
+ class Policy(nn.Module):
+     def __init__(self, history_len: int, proprio_dim: int, future_frames: int, goal_frame_dim: int, action_dim: int,
+                  encoder_dims: list[int], decoder_dims: list[int], latent_dim: int = 32,
+-                 norm_position: NormPosition = NormPosition.POST):
++                 norm_position: NormPosition = NormPosition.POST, root_pos: bool = False):
+         super().__init__()
+-        self.encoder = MotionEncoder(future_frames, goal_frame_dim, encoder_dims, latent_dim, norm_position)
++        self.encoder = MotionEncoder(future_frames, goal_frame_dim, encoder_dims, latent_dim, norm_position, root_pos)
+         self.proprio_normalizer = Normalizer(proprio_dim, epsilon=NORM_EPS)
+         self.layers, feature_dim = make_mlp_layers(latent_dim + history_len * proprio_dim, decoder_dims,
+                                                    activate_function=nn.SiLU(), norm_position=norm_position)
+@@ -31,7 +32,7 @@
+ 
+     @torch.no_grad()
+     def update_normalizers(self, obs: dict[str, torch.Tensor]):
+-        self.encoder.normalizer.update(obs["goal"])
++        self.encoder.update_normalizer(obs["goal"])
+         self.proprio_normalizer.update(obs["policy"])
+ 
+     def forward(self, obs: dict[str, torch.Tensor]) -> torch.Tensor:
+diff -ruN a/supermimic/wm/task.py b/supermimic/wm/task.py
+--- a/supermimic/wm/task.py
++++ b/supermimic/wm/task.py
+@@ -26,8 +26,10 @@
+ 
+ 
+ class TrackingTask:
+-    def __init__(self, env: G1TrackingEnv, termination_temperature: tuple[float, float] = (0.02, 0.05)):
++    def __init__(self, env: G1TrackingEnv, termination_temperature: tuple[float, float] = (0.02, 0.05),
++                 critic_prev_action: bool = False):
+         cfg = env.cfg
++        self.critic_prev_action = critic_prev_action
+         self.device = env.device
+         self.motions = m = env.motions
+         self.fk = TorchFK(env.model, env.device)
+@@ -102,4 +104,5 @@
+         return 1.0 - alive
+ 
+     def critic_obs(self, proprio, state, goal, context):
+-        return critic_observation({"proprio": proprio, "state": state, "goal": goal, "context": context})
++        return critic_observation({"proprio": proprio, "state": state, "goal": goal, "context": context},
++                                  self.critic_prev_action)
 diff -ruN a/supermimic/wm/trainer.py b/supermimic/wm/trainer.py
 --- a/supermimic/wm/trainer.py
 +++ b/supermimic/wm/trainer.py
-@@ -30,6 +30,7 @@
+@@ -30,7 +30,18 @@
  from RLAlg.utils import set_seed_everywhere
  
  from supermimic.envs import G1TrackingEnv, G1TrackingEnvCfg
+-from supermimic.ppo.model import Critic, context_scales, critic_observation_dim, fixed_scale, goal_scales, proprio_scales
++from supermimic.envs.g1_tracking_env import env_dims
 +from supermimic.wm.amortized import refresh_hard_bins
- from supermimic.ppo.model import Critic, context_scales, critic_observation_dim, fixed_scale, goal_scales, proprio_scales
++from supermimic.ppo.model import (
++    Critic,
++    context_scales,
++    critic_observation_dim,
++    fixed_scale,
++    goal_scales,
++    proprio_scales,
++    sees_prev_action,
++    sees_root_pos,
++)
  from supermimic.wm.dynamics import WorldModel
  from supermimic.wm.policy import Policy
-@@ -87,6 +88,17 @@
+ from supermimic.wm.replay import TransitionBuffer
+@@ -79,6 +90,10 @@
+     critic_dims: list[int] = field(default_factory=lambda: [256, 128])
+     latent_dim: int = 32
+     norm_position: str = "POST"
++    # The policy reads the reference root position relative to the robot's root. Off as in the original, whose actor
++    # needs no position estimate on the robot; the critic always reads it.
++    policy_root_pos: bool = False
++    critic_prev_action: bool = False        # the critic reads the previous action; off as in the original
+     # data collection
+     action_noise: float = 0.1
+     buffer_steps: int = 1000
+@@ -87,6 +102,17 @@
      # schedule
      lr_decay_iterations: int = 250_000
      lr_final_ratio: float = 0.03
@@ -519,7 +835,35 @@ diff -ruN a/supermimic/wm/trainer.py b/supermimic/wm/trainer.py
  
  
  class Trainer:
-@@ -149,6 +161,7 @@
+@@ -106,7 +132,7 @@
+         env_cfg.seed = seed
+         self.env_cfg = env_cfg
+         self.env = G1TrackingEnv(env_cfg)
+-        self.task = TrackingTask(self.env, cfg.termination_temperature)
++        self.task = TrackingTask(self.env, cfg.termination_temperature, cfg.critic_prev_action)
+         rew = env_cfg.rewards
+         r_max = self.env.control_dt * sum(getattr(rew, k)[0] for k in
+                                           ("body_pos", "body_ori", "body_lin_vel", "body_ang_vel", "anchor_pos", "anchor_ori"))
+@@ -120,13 +146,14 @@
+         env = self.env
+         P, G, A = env.PROPRIO_DIM, env.GOAL_FRAME_DIM, env.NUM_ACTIONS
+         norm = NormPosition[cfg.norm_position]
+-        self.policy = Policy(H, P, K, G, A, cfg.encoder_dims, cfg.decoder_dims, cfg.latent_dim, norm).to(self.device)
+-        self.critic = Critic(critic_observation_dim(env), cfg.critic_dims, norm).to(self.device)
++        self.policy = Policy(H, P, K, G, A, cfg.encoder_dims, cfg.decoder_dims, cfg.latent_dim, norm,
++                             cfg.policy_root_pos).to(self.device)
++        self.critic = Critic(critic_observation_dim(env_dims(A), K, cfg.critic_prev_action), cfg.critic_dims, norm).to(self.device)
+         self.world_model = WorldModel(A, env.CONTEXT_DIM, hidden_dims=cfg.wm_dims, norm_position=norm).to(self.device)
+         if cfg.input_norm == "fixed":
+-            fixed_scale(self.policy.encoder.normalizer, *goal_scales(A))
++            fixed_scale(self.policy.encoder.normalizer, *goal_scales(A, cfg.policy_root_pos))
+             fixed_scale(self.policy.proprio_normalizer, *proprio_scales(A))
+-            fixed_scale(self.critic.normalizer, *proprio_scales(A), (4, 1.0), *goal_scales(A) * K, *context_scales(A))
++            fixed_scale(self.critic.normalizer, *proprio_scales(A, cfg.critic_prev_action), (4, 1.0), *goal_scales(A) * K, *context_scales(A))
+             fixed_scale(self.world_model.in_normalizer, (10, 1.0), (A, 0.5), (A, 3.0), (A, 1.0), *context_scales(A))
+ 
+         lr = cfg.learning_rate
+@@ -149,6 +176,7 @@
          self.global_step = 0
          self.iteration = 0
          self._collect_credit = 0.0
@@ -527,7 +871,7 @@ diff -ruN a/supermimic/wm/trainer.py b/supermimic/wm/trainer.py
          self.episode_return = torch.zeros(self.num_envs, device=self.device)
          self.episode_length = torch.zeros(self.num_envs, device=self.device)
          self.use_wandb = use_wandb
-@@ -393,7 +406,12 @@
+@@ -393,7 +421,12 @@
          warmup = defaultdict(list)
          self.collect(self.cfg.warmup_steps, warmup)
          metrics, timings = defaultdict(list), defaultdict(float)
@@ -541,7 +885,7 @@ diff -ruN a/supermimic/wm/trainer.py b/supermimic/wm/trainer.py
              self._collect_credit += 1.0 / self.cfg.utd_ratio
              steps = int(self._collect_credit)
              self._collect_credit -= steps
-@@ -411,6 +429,7 @@
+@@ -411,6 +444,7 @@
              for s in self.schedulers:
                  s.step()
              self.iteration += 1
@@ -549,7 +893,7 @@ diff -ruN a/supermimic/wm/trainer.py b/supermimic/wm/trainer.py
              if self.iteration % log_interval == 0:
                  self.log(metrics, {k: v / log_interval for k, v in timings.items()})
                  metrics, timings = defaultdict(list), defaultdict(float)
-@@ -418,10 +437,22 @@
+@@ -418,10 +452,22 @@
                  self.save(self.log_dir / f"model_{self.iteration}.pt")
          self.save(self.log_dir / "model_final.pt")
  
@@ -573,7 +917,7 @@ diff -ruN a/supermimic/wm/trainer.py b/supermimic/wm/trainer.py
              "algorithm": self.algorithm_name,
              "policy": self.policy.state_dict(),
              "critic": self.critic.state_dict(),
-@@ -432,8 +463,14 @@
+@@ -432,11 +478,24 @@
              "global_step": self.global_step,
              "cfg": asdict(self.cfg),
              "sampler": {k: getattr(self.env.sampler, k) for k in ("bin_score", "bin_visits", "past_weight")},
@@ -589,6 +933,16 @@ diff -ruN a/supermimic/wm/trainer.py b/supermimic/wm/trainer.py
  
      def load(self, path):
          ckpt = torch.load(path, map_location=self.device)
++        dims = env_dims(self.env.NUM_ACTIONS)
++        inputs = {"policy_root_pos": sees_root_pos(ckpt["policy"], dims["GOAL_FRAME_DIM"]),
++                  "critic_prev_action": sees_prev_action(ckpt["critic"], dims, self.env_cfg.future_frames)}
++        wrong = {k: v for k, v in inputs.items() if v != getattr(self.cfg, k)}
++        if wrong:
++            raise ValueError(f"{path} has other network inputs; set " + ", ".join(f"{k}={v}" for k, v in wrong.items())
++                             + " in the config")
+         self.policy.load_state_dict(ckpt["policy"])
+         self.critic.load_state_dict(ckpt["critic"])
+         self.world_model.load_state_dict(ckpt["world_model"])
 diff -ruN a/tests/test_sampler.py b/tests/test_sampler.py
 --- a/tests/test_sampler.py
 +++ b/tests/test_sampler.py
@@ -741,3 +1095,105 @@ diff -ruN a/tests/test_sampler.py b/tests/test_sampler.py
 +    assert s.exposure[0] == 99.5 and s.fall_count[3] == 0.5
 +    s.fall_rates(decay=0.0)
 +    assert s.exposure.sum() == 0.0 and s.fall_count.sum() == 0.0
+diff -ruN a/tests/test_world_model.py b/tests/test_world_model.py
+--- a/tests/test_world_model.py
++++ b/tests/test_world_model.py
+@@ -5,9 +5,20 @@
+ 
+ from supermimic.envs import G1TrackingEnv, G1TrackingEnvCfg
+ from supermimic.envs.g1_tracking_env import env_dims
+-from supermimic.ppo.model import context_scales, goal_scales, proprio_scales
++from supermimic.envs.tracking import goal_obs, tracking_errors
++from supermimic.ppo.model import (
++    actor_goal,
++    context_scales,
++    critic_observation,
++    critic_observation_dim,
++    goal_scales,
++    proprio_scales,
++    sees_root_pos,
++)
++from supermimic.utils.math import quat_apply, quat_mul
+ from supermimic.wm.dynamics import WorldModel
+ from supermimic.wm.kinematics import TorchFK
++from supermimic.wm.policy import Policy
+ 
+ import os
+ 
+@@ -67,9 +78,76 @@
+     size = lambda groups: sum(n for n, _ in groups)
+     assert size(proprio_scales(joints)) == d["PROPRIO_DIM"]
+     assert size(goal_scales(joints)) == d["GOAL_FRAME_DIM"]
++    assert size(goal_scales(joints, root_pos=False)) == d["GOAL_FRAME_DIM"] - 3
++    for prev_action in (False, True):
++        obs = {"state": torch.zeros(1, d["STATE_DIM"]), "proprio": torch.zeros(1, d["PROPRIO_DIM"]),
++               "goal": torch.zeros(1, 10, d["GOAL_FRAME_DIM"]), "context": torch.zeros(1, d["CONTEXT_DIM"])}
++        scales = size(proprio_scales(joints, prev_action)) + 4 + 10 * size(goal_scales(joints)) + size(context_scales(joints))
++        assert critic_observation(obs, prev_action).shape[-1] == critic_observation_dim(d, 10, prev_action) == scales
+     assert size(context_scales(joints)) == d["CONTEXT_DIM"]
+ 
+ 
++def small_policy(joints, root_pos):
++    d = env_dims(joints)
++    return Policy(10, d["PROPRIO_DIM"], 10, d["GOAL_FRAME_DIM"], joints, [16], [16], root_pos=root_pos)
++
++
++@pytest.mark.parametrize("joints", [23, 29])
++def test_policy_does_not_see_the_root_position(joints):
++    d = env_dims(joints)
++    obs = {"policy": torch.randn(4, 10, d["PROPRIO_DIM"]), "goal": torch.randn(4, 10, d["GOAL_FRAME_DIM"])}
++    moved = dict(obs, goal=obs["goal"].clone())
++    moved["goal"][..., 2 * joints : 2 * joints + 3] += 1.0                    # where goal_obs puts the relative position
++    turned = dict(obs, goal=obs["goal"].clone())
++    turned["goal"][..., 2 * joints + 3 :] += 1.0
++    blind, seeing = small_policy(joints, False), small_policy(joints, True)
++    assert torch.equal(blind(obs), blind(moved)) and not torch.equal(blind(obs), blind(turned))
++    assert not torch.equal(seeing(obs), seeing(moved))
++    assert sees_root_pos(seeing.state_dict(), d["GOAL_FRAME_DIM"]) and not sees_root_pos(blind.state_dict(), d["GOAL_FRAME_DIM"])
++    blind.update_normalizers(obs)
++
++
++@pytest.mark.parametrize("joints", [23, 29])
++def test_critic_does_not_see_the_previous_action(joints):
++    d = env_dims(joints)
++    obs = {"state": torch.randn(4, d["STATE_DIM"]), "proprio": torch.randn(4, d["PROPRIO_DIM"]),
++           "goal": torch.randn(4, 10, d["GOAL_FRAME_DIM"]), "context": torch.randn(4, d["CONTEXT_DIM"])}
++    a0, a1 = torch.zeros(4, joints), torch.ones(4, joints)
++    with_action = lambda a: dict(obs, proprio=torch.cat((obs["proprio"][:, :-joints], a), -1))   # proprio_obs: a last
++    assert torch.equal(critic_observation(with_action(a0)), critic_observation(with_action(a1)))
++    assert not torch.equal(critic_observation(with_action(a0), True), critic_observation(with_action(a1), True))
++    moved = dict(obs, goal=obs["goal"] + 1.0)                                  # the critic keeps the whole goal
++    assert (critic_observation(obs) != critic_observation(moved)).sum(-1).eq(10 * d["GOAL_FRAME_DIM"]).all()
++
++
++def test_heading_offset_costs_only_the_anchor_orientation():
++    torch.manual_seed(0)
++    n, b = 16, 5
++    quat = torch.nn.functional.normalize(torch.randn(n, b, 4), dim=-1)
++    ref = (torch.randn(n, b, 3), quat, torch.randn(n, b, 3), torch.randn(n, b, 3))
++    yaw = torch.zeros(n, b, 4)
++    angle = 3.0 * torch.rand(n, 1) - 1.5
++    yaw[..., 2], yaw[..., 3] = torch.sin(angle / 2), torch.cos(angle / 2)
++    anchor = ref[0][:, :1]
++    turned = (anchor + quat_apply(yaw, ref[0] - anchor), quat_mul(yaw, quat), quat_apply(yaw, ref[2]), quat_apply(yaw, ref[3]))
++    same = tracking_errors(ref, ref, 0, torch.arange(b))
++    errs = tracking_errors(turned, ref, 0, torch.arange(b))
++    for k in ("body_pos", "body_ori", "body_lin_vel", "body_ang_vel", "anchor_pos"):
++        assert errs[k].max() < 1e-5 and same[k].max() < 1e-5, k
++    assert torch.allclose(errs["anchor_ori"], angle[:, 0].square(), atol=1e-3)
++
++
++@pytest.mark.parametrize("joints", [23, 29])
++def test_goal_layout_matches_what_the_policy_drops(joints):
++    n, k = 2, 10
++    quat = torch.zeros(n, k, 4)
++    quat[..., 3] = 1.0
++    q = torch.zeros(n, k, joints)
++    goal = lambda x: goal_obs(torch.zeros(n, k, 3) + x, quat, q, q, torch.zeros(n, 3), quat[:, 0], q[0, 0])
++    assert torch.equal(actor_goal(goal(0.0)), actor_goal(goal(1.0)))
++    assert (goal(0.0) != goal(1.0)).sum(-1).eq(3).all()
++
++
+ @pytest.mark.parametrize("inputs, outputs", [(True, True), (False, True), (True, False)])
+ def test_world_model_normalizer_updates_are_selectable(inputs, outputs):
+     joints, context_dim = 23, env_dims(23)["CONTEXT_DIM"]

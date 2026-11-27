@@ -4,7 +4,7 @@
 #   ./runs/full/follow.sh user@host:path/to/trustmimic [user@host2:path ...]   WAIT=20 minutes between passes; GPU, ROBOT, RSH as in run.sh, fetch.sh
 # Several machines: all of them as arguments, fetched in turn and benchmarked here one run after another; the runs' names must differ.
 [ $# -gt 0 ] || { echo "usage: $0 user@host:path/to/trustmimic [user@host2:path ...]"; exit 1; }
-ROBOT=${ROBOT:-g1_29dof}; dof=${ROBOT#g1_}${SET:+_$SET}; ITERATIONS=${ITERATIONS:-25000}; SAVE=${SAVE:-1000}; CURVE_STEP=${CURVE_STEP:-1000}; EMA_START=${EMA_START:-5000}
+ROBOT=${ROBOT:-g1_29dof}; dof=${ROBOT#g1_}${SET:+_$SET}${TAG:+_$TAG}; ITERATIONS=${ITERATIONS:-25000}; SAVE=${SAVE:-1000}; CURVE_STEP=${CURVE_STEP:-1000}; EMA_START=${EMA_START:-5000}
 complete() {  # run directory: the last checkpoint is here and no benchmark of run.sh is missing
   local d=$1 i ITERATIONS=$ITERATIONS
   [ -f $d/iterations.txt ] && ITERATIONS=$(cat $d/iterations.txt)
