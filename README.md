@@ -2,6 +2,8 @@
 
 Capped world-model policy gradients for humanoid motion tracking, on the Unitree G1 (29 and 23 dof).
 
+Paper: [arXiv:2611.27648](https://arxiv.org/abs/2611.27648)
+
 TrustMimic builds on [SuperMimic](https://github.com/XZDang13/supermimic), which trains a tracker by backpropagating
 imagined returns through a learned world model. A few imagined rollouts carry most of that gradient. Neither a second
 rollout from the same state nor the simulator backs them: the part of a rollout's gradient that holds up levels off at
